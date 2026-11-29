@@ -37,6 +37,7 @@
 /* backport for 4.19: use unified kernel public API header instead of userspace headers. */
 #include "../../include/linux/zxc.h"
 #include "rapidhash.h"
+#include "zxc_build.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1500,6 +1501,20 @@ static ZXC_ALWAYS_INLINE uint8_t zxc_hash8(const uint8_t* p) {
 }
 
 /**
+ * @brief Block header integrity (FORMAT.md Sec 4.1, 7.1): checksum byte matches,
+ *        Block Flags and Reserved are 0.
+ *
+ * @param[in] p The 8 header bytes, checksum included.
+ * @return 1 when the header is sound, 0 otherwise.
+ */
+static ZXC_ALWAYS_INLINE int zxc_block_header_ok(const uint8_t* p) {
+    uint8_t temp[ZXC_BLOCK_HEADER_SIZE];
+    ZXC_MEMCPY(temp, p, ZXC_BLOCK_HEADER_SIZE);
+    temp[7] = 0;  // The checksum covers the header with its own byte zeroed
+    return p[7] == zxc_hash8(temp) && (p[1] | p[2]) == 0;
+}
+
+/**
  * @brief Computes the 2-byte checksum for file and dictionary headers.
  *
  * Two multiplies in a chain: the first half is mixed, the second is added and
@@ -1575,6 +1590,25 @@ static ZXC_ALWAYS_INLINE void zxc_copy32(void* dst, const void* src) {
 #endif
 }
 
+// Portable De Bruijn ctz for compilers without a bit-scan builtin; x must be
+// non-zero. Always compiled so the unit tests can check every bit position:
+// no CI compiler reaches the #else branches that use them.
+static ZXC_ALWAYS_INLINE int zxc_ctz32_debruijn(const uint32_t x) {
+    static const int DeBruijn32[32] = {0,  1,  28, 2,  29, 14, 24, 3,  30, 22, 20,
+                                       15, 25, 17, 4,  8,  31, 27, 13, 23, 21, 19,
+                                       16, 7,  26, 12, 18, 6,  11, 5,  10, 9};
+    return DeBruijn32[((uint32_t)((x & (0U - x)) * 0x077CB531U)) >> 27];
+}
+
+static ZXC_ALWAYS_INLINE int zxc_ctz64_debruijn(const uint64_t x) {
+    // Table and multiplier must come from the same sequence (0x03F79D71B4CB0A89).
+    static const int Debruijn64[64] = {
+        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,  62, 55, 59, 36, 53, 51,
+        43, 22, 45, 39, 33, 30, 24, 18, 12, 5,  63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21,
+        44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6};
+    return Debruijn64[((x & (0ULL - x)) * 0x03F79D71B4CB0A89ULL) >> 58];
+}
+
 /**
  * @brief Counts trailing zeros, returning 32 for a zero input.
  *
@@ -1593,11 +1627,7 @@ static ZXC_ALWAYS_INLINE int zxc_ctz32(const uint32_t x) {
     _BitScanForward(&r, x);
     return (int)r;
 #else
-    // Fallback De Bruijn (32 bits)
-    static const int DeBruijn32[32] = {0,  1,  28, 2,  29, 14, 24, 3,  30, 22, 20,
-                                       15, 25, 17, 4,  8,  31, 27, 13, 23, 21, 19,
-                                       16, 7,  26, 12, 18, 6,  11, 5,  10, 9};
-    return DeBruijn32[((uint32_t)((x & (0U - x)) * 0x077CB531U)) >> 27];
+    return zxc_ctz32_debruijn(x);
 #endif
 }
 
@@ -1626,12 +1656,7 @@ static ZXC_ALWAYS_INLINE int zxc_ctz64(const uint64_t x) {
     _BitScanForward(&r, (uint32_t)(x >> 32));
     return 32 + (int)r;
 #else
-    // Fallback De Bruijn for non-GCC/non-MSVC compilers
-    static const int Debruijn64[64] = {
-        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,  62, 55, 59, 36, 53, 51,
-        43, 22, 45, 39, 33, 30, 24, 18, 12, 5,  63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21,
-        44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6};
-    return Debruijn64[((x & (0ULL - x)) * 0x03F79D71B4CA8B09ULL) >> 58];
+    return zxc_ctz64_debruijn(x);
 #endif
 }
 
@@ -2017,7 +2042,8 @@ typedef struct {
  *                               workspace and @c ctx->dict_buffer is set.
  *
  * @return @c ZXC_OK on success, or a negative @ref zxc_error_t code (notably
- *         @c ZXC_ERROR_MEMORY on allocation failure).
+ *         @c ZXC_ERROR_MEMORY on allocation failure). @p ctx is cleared either
+ *         way, so zxc_cctx_free() may follow a failure.
  */
 int zxc_cctx_init(zxc_cctx_t* ctx, const size_t chunk_size, const int mode, const int level,
                   const int checksum_enabled, const size_t dict_size);
@@ -2197,14 +2223,16 @@ typedef struct {
  * @param[in]  dst_capacity  Total capacity of @p dst in bytes.
  * @param[in]  chunk_size    Block size to encode in the header.
  * @param[in]  has_checksum  Non-zero if the checksum bit must be set.
- * @param[in]  dict_id       Dictionary ID (0 = no dictionary).
+ * @param[in]  has_dict      Non-zero if the archive needs a dictionary.
+ * @param[in]  dict_id       Dictionary ID, stored when @p has_dict.
  * @param[in]  has_seek      Non-zero if the archive will carry a SEK block.
  *
  * @return Number of bytes written (@c ZXC_FILE_HEADER_SIZE) on success,
  *         or @c ZXC_ERROR_DST_TOO_SMALL if @p dst_capacity is insufficient.
  */
 int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, const size_t chunk_size,
-                          const int has_checksum, const uint32_t dict_id, const int has_seek);
+                          const int has_checksum, const int has_dict, const uint32_t dict_id,
+                          const int has_seek);
 
 /**
  * @brief Validates and reads the ZXC file header from @p src.
@@ -2218,8 +2246,10 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
  *                               block size. May be @c NULL.
  * @param[out] out_has_checksum  Optional pointer that receives the checksum
  *                               flag. May be @c NULL.
+ * @param[out] out_has_dict      Optional pointer that receives the dictionary
+ *                               flag. May be @c NULL.
  * @param[out] out_dict_id       Optional pointer that receives the dictionary
- *                               ID (0 if none). May be @c NULL.
+ *                               ID, 0 when the flag is clear. May be @c NULL.
  * @param[out] out_has_seek      Optional pointer that receives the seek-table
  *                               flag. May be @c NULL.
  *
@@ -2228,14 +2258,15 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
  *         @c ZXC_ERROR_BAD_VERSION).
  */
 int zxc_read_file_header(const uint8_t* RESTRICT src, const size_t src_size, size_t* out_block_size,
-                         int* out_has_checksum, uint32_t* out_dict_id, int* out_has_seek);
+                         int* out_has_checksum, int* out_has_dict, uint32_t* out_dict_id,
+                         int* out_has_seek);
 
 /** @brief The verdict on @p n bytes too short for a frame: the header speaks first,
  *  then @ref ZXC_ERROR_SRC_TOO_SMALL. */
 static inline int zxc_short_input_verdict(const uint8_t* p, const size_t n) {
     size_t chunk = 0;
     const int rc = zxc_read_file_header(p, n < ZXC_FILE_HEADER_SIZE ? n : ZXC_FILE_HEADER_SIZE,
-                                        &chunk, NULL, NULL, NULL);
+                                        &chunk, NULL, NULL, NULL, NULL);
     return rc != ZXC_OK ? rc : ZXC_ERROR_SRC_TOO_SMALL;
 }
 
@@ -2266,10 +2297,9 @@ static ZXC_ALWAYS_INLINE zxc_scan_src_t zxc_scan_src_mem(const uint8_t* data, co
 
 /** @brief What @ref zxc_scan_container learns about a container. */
 typedef struct {
-    uint64_t dsize;         /**< Sum of the stored decompressed sizes. */
-    uint64_t frames;        /**< ZXC frames. */
-    uint32_t first_dict_id; /**< Dictionary id of the first frame, 0 without one. */
-    int uses_dict;          /**< A frame bound to a dictionary. */
+    uint64_t dsize;  /**< Sum of the stored decompressed sizes. */
+    uint64_t frames; /**< ZXC frames. */
+    int uses_dict;   /**< A frame bound to a dictionary. */
 } zxc_container_info_t;
 
 /**
@@ -2284,7 +2314,6 @@ typedef struct {
  */
 int zxc_container_next(const zxc_scan_src_t* src, uint64_t pos);
 
-#ifndef ZXC_NO_FRAME_API
 /**
  * @brief Measures the frame ending at @p end without decoding: its footer's
  *        compressed size gives where it starts.
@@ -2294,10 +2323,12 @@ int zxc_container_next(const zxc_scan_src_t* src, uint64_t pos);
  * @param[out] start Offset of the frame's header.
  * @param[out] info  Its header and footer, checked like zxc_get_frame_info().
  * @param[out] footer_len Footer bytes, digest included; may be NULL.
+ * @param[out] has_dict   The header's dictionary flag; may be NULL.
  * @return @ref ZXC_OK, or a negative @ref zxc_error_t.
  */
+#ifndef ZXC_NO_FRAME_API
 int zxc_scan_frame(const zxc_scan_src_t* src, uint64_t end, uint64_t* start, zxc_frame_info_t* info,
-                   size_t* footer_len);
+                   size_t* footer_len, int* has_dict);
 
 /**
  * @brief The frame that must span all of @p src: zxc_get_frame_info() and its
@@ -2458,7 +2489,6 @@ static inline size_t zxc_frame_tail_len(const uint64_t total) {
     return body < ZXC_FOOTER_MAX_SIZE_WITH_DIGEST ? (size_t)body : ZXC_FOOTER_MAX_SIZE_WITH_DIGEST;
 }
 
-#ifndef ZXC_NO_FRAME_API
 /**
  * @brief Validates a frame from its header and the end of its bytes: the one
  *        check behind zxc_get_frame_info(), its FILE* twin and the size queries.
@@ -2469,10 +2499,12 @@ static inline size_t zxc_frame_tail_len(const uint64_t total) {
  * @param[in]  total      Bytes of the whole input.
  * @param[out] info       Filled on success.
  * @param[out] footer_len Footer bytes, digest included; may be NULL.
+ * @param[out] has_dict   The header's dictionary flag; may be NULL.
  * @return @ref ZXC_OK, or a negative @ref zxc_error_t.
  */
+#ifndef ZXC_NO_FRAME_API
 int zxc_read_frame_info(const uint8_t* header, const uint8_t* tail, size_t tail_len, uint64_t total,
-                        zxc_frame_info_t* info, size_t* footer_len);
+                        zxc_frame_info_t* info, size_t* footer_len, int* has_dict);
 
 /** @brief Copies the fields of @p got that fit the caller's @p info_size bytes. */
 static ZXC_ALWAYS_INLINE void zxc_frame_info_copy(zxc_frame_info_t* info, const size_t info_size,

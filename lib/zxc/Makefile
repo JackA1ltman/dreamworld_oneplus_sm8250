@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# ZXC compression library (kernel port of upstream 1.0.1).
+# ZXC compression library (kernel port of upstream 1.0.3).
 #
 # Global flags:
 #   -DZXC_STATIC_DEFINE      No shared-library export attributes.
@@ -8,6 +8,9 @@
 #                            includes; forces ZXC_ONLY_DEFAULT in the dispatcher.
 #   -DZXC_NO_FRAME_API       Drop the framed-archive API (file header / EOF
 #                            block / footer). zram needs only the block API.
+#   -DZXC_NO_DICT            Drop dictionary encode/decode paths (zram and
+#                            crypto/zxc do not use dictionaries; cuts decoder
+#                            object size significantly).
 #
 # zxc_compress.c / zxc_decompress.c / zxc_huffman.c are compiled with
 # ZXC_FUNCTION_SUFFIX=_default so their entry points carry the "_default"
@@ -21,7 +24,7 @@
 # instead of rewriting the ported sources. -Wno-gcc-compat keeps clang from
 # flagging the loop-declaration extension under the strict default mode.
 
-ccflags-y += -DZXC_STATIC_DEFINE -DZXC_DISABLE_SIMD -DZXC_NO_FRAME_API
+ccflags-y += -DZXC_STATIC_DEFINE -DZXC_DISABLE_SIMD -DZXC_NO_FRAME_API -DZXC_NO_DICT
 ccflags-y += -std=gnu11
 ccflags-y += -Wno-declaration-after-statement $(call cc-option,-Wno-gcc-compat,)
 # Upstream kernel Kbuild raises frame-warn limit: zxc_encode_block_spl (~5968 B)

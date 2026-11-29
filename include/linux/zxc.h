@@ -2,7 +2,7 @@
 /*
  * ZXC - High-performance lossless compression
  *
- * Kernel public API header (port of upstream ZXC 1.0.1 to the Linux kernel).
+ * Kernel public API header (port of upstream ZXC 1.0.3 to the Linux kernel).
  *
  * This header merges the upstream zxc_constants.h, zxc_error.h, zxc_opts.h and
  * the subset of zxc_buffer.h that is compiled into the kernel build:
@@ -35,7 +35,7 @@ extern "C" {
 
 #define ZXC_VERSION_MAJOR 1
 #define ZXC_VERSION_MINOR 0
-#define ZXC_VERSION_PATCH 1
+#define ZXC_VERSION_PATCH 3
 #define ZXC_VERSION_CODENAME "Hydrogen"
 
 #define ZXC_STR_HELPER(x) #x
