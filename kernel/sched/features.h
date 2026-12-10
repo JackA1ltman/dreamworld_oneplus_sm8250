@@ -1,11 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Only give sleepers 50% of their service deficit. This allows
+ * them to run sooner, but does not allow tons of sleepers to
+ * rip the spread apart.
+ */
+SCHED_FEAT(GENTLE_FAIR_SLEEPERS, true)
 
 /*
- * Using the avg_vruntime, do the right thing and preserve lag across
- * sleep+wake cycles. EEVDF placement strategy #1, #2 if disabled.
+ * Place new tasks ahead so that they do not starve already running
+ * tasks
  */
-SCHED_FEAT(PLACE_LAG, true)
-SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
+SCHED_FEAT(START_DEBIT, true)
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed
@@ -15,7 +20,14 @@ SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
 SCHED_FEAT(NEXT_BUDDY, false)
 
 /*
- * Consider buddies to be cache hot, decreases the likeliness of a
+ * Prefer to schedule the task that ran last (when we did
+ * wake-preempt) as that likely will touch the same data, increases
+ * cache locality.
+ */
+SCHED_FEAT(LAST_BUDDY, true)
+
+/*
+ * Consider buddies to be cache hot, decreases the likelyness of a
  * cache buddy being migrated away, increases cache locality.
  */
 SCHED_FEAT(CACHE_HOT_BUDDY, true)
