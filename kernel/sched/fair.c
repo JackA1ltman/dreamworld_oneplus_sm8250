@@ -22,6 +22,7 @@
  */
 #include "sched.h"
 
+#include <linux/overflow.h>
 #include <linux/rbtree_augmented.h>
 #include <trace/events/sched.h>
 
@@ -681,7 +682,7 @@ u64 avg_vruntime(struct cfs_rq *cfs_rq)
 		if (runtime < 0)
 			runtime -= (weight - 1);
 
-		delta = div_s64(runtime, weight);
+		delta = div64_long(runtime, weight);
 	} else if (curr) {
 		delta = vruntime_op(curr->vruntime, "-", cfs_rq->zero_vruntime);
 	}
@@ -732,7 +733,7 @@ int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	return vruntime_eligible(cfs_rq, se->vruntime);
 }
 
-static struct sched_entity *__pick_root_entity(struct cfs_rq *cfs_rq)
+struct sched_entity *__pick_root_entity(struct cfs_rq *cfs_rq)
 {
 	struct rb_node *root = cfs_rq->tasks_timeline.rb_root.rb_node;
 
@@ -3206,23 +3207,73 @@ static inline void
 dequeue_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se) { }
 #endif
 
+static inline s64
+rescale_vtime(s64 val, s64 old_weight, long new_weight)
+{
+	s64 prod;
+
+	if (unlikely(!val || old_weight == new_weight))
+		return val;
+
+	if (unlikely(old_weight <= 0))
+		return 0;
+
+	/*
+	 * Preserve the raw unscaled weight ratio (including sub-1024 cgroup
+	 * weights from calc_group_shares()). Only shift both weights down
+	 * together if the intermediate 64-bit signed product would overflow.
+	 */
+	while (check_mul_overflow(val, old_weight, &prod)) {
+		if (old_weight <= 1 || new_weight <= 1)
+			return val < 0 ? S64_MIN : S64_MAX;
+		old_weight >>= 1;
+		new_weight >>= 1;
+	}
+
+	return div64_long(prod, new_weight);
+}
+
 static void
 rescale_entity(struct sched_entity *se, unsigned long weight, bool rel_vprot)
 {
-	unsigned long old_weight = scale_load_down(se->load.weight);
-	unsigned long new_weight = scale_load_down(weight);
+	s64 old_weight = se->load.weight;
+	long new_weight = weight;
 
-	if (unlikely(!new_weight))
+	if (unlikely(new_weight <= 0))
 		new_weight = 1;
 
-	se->vlag = div64_long(se->vlag * old_weight, new_weight);
+	se->vlag = rescale_vtime(se->vlag, old_weight, new_weight);
 
 	if (se->rel_deadline)
-		se->deadline = div64_long((s64)se->deadline * old_weight, new_weight);
+		se->deadline = rescale_vtime((s64)se->deadline, old_weight, new_weight);
 
 	if (rel_vprot)
-		se->vprot = div64_long((s64)se->vprot * old_weight, new_weight);
+		se->vprot = rescale_vtime((s64)se->vprot, old_weight, new_weight);
 }
+
+#ifdef CONFIG_SMP
+static void update_entity_runnable_weight(struct cfs_rq *cfs_rq,
+					  struct sched_entity *se,
+					  unsigned long runnable)
+{
+	u32 divider;
+
+	if (se->runnable_weight == runnable)
+		return;
+
+	if (se->on_rq)
+		dequeue_runnable_load_avg(cfs_rq, se);
+
+	se->runnable_weight = runnable;
+
+	divider = LOAD_AVG_MAX - 1024 + se->avg.period_contrib;
+	se->avg.runnable_load_avg =
+		div_u64(se_runnable(se) * se->avg.runnable_load_sum, divider);
+
+	if (se->on_rq)
+		enqueue_runnable_load_avg(cfs_rq, se);
+}
+#endif
 
 static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			    unsigned long weight, unsigned long runnable)
@@ -3230,6 +3281,15 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	bool curr = cfs_rq->curr == se;
 	bool rel_vprot = false;
 	u64 avruntime = 0;
+
+	if (unlikely(se->load.weight == weight)) {
+#ifdef CONFIG_SMP
+		update_entity_runnable_weight(cfs_rq, se, runnable);
+#else
+		se->runnable_weight = runnable;
+#endif
+		return;
+	}
 
 	if (se->on_rq) {
 		/* commit outstanding execution time */
@@ -3280,15 +3340,13 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	}
 }
 
-void reweight_task(struct task_struct *p, int prio)
+void reweight_task(struct task_struct *p, const struct load_weight *lw)
 {
 	struct sched_entity *se = &p->se;
 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
-	struct load_weight *load = &se->load;
-	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
 
-	reweight_entity(cfs_rq, se, weight, weight);
-	load->inv_weight = sched_prio_to_wmult[prio];
+	reweight_entity(cfs_rq, se, lw->weight, lw->weight);
+	se->load.inv_weight = lw->inv_weight;
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -3464,13 +3522,17 @@ static void update_cfs_group(struct sched_entity *se)
 
 #ifndef CONFIG_SMP
 	runnable = shares = READ_ONCE(gcfs_rq->tg->shares);
-
-	if (likely(se->load.weight == shares))
-		return;
 #else
 	shares   = calc_group_shares(gcfs_rq);
 	runnable = calc_group_runnable(gcfs_rq, shares);
 #endif
+
+	if (likely(se->load.weight == shares)) {
+#ifdef CONFIG_SMP
+		update_entity_runnable_weight(cfs_rq_of(se), se, runnable);
+#endif
+		return;
+	}
 
 	reweight_entity(cfs_rq_of(se), se, shares, runnable);
 }
@@ -4444,7 +4506,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		lag *= load + scale_load_down(se->load.weight);
 		if (WARN_ON_ONCE(!load))
 			load = 1;
-		lag = div_s64(lag, load);
+		lag = div64_long(lag, load);
 	}
 
 	se->vruntime = vruntime - lag;
