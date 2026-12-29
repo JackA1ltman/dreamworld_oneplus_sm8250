@@ -2,6 +2,7 @@
 
 #include <linux/kernel.h>
 #include <linux/lz4.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
@@ -33,7 +34,7 @@ static void lz4hc_destroy(struct zcomp_ctx *ctx)
 		return;
 
 	kfree(zctx->dstrm);
-	kfree(zctx->cstrm);
+	kvfree(zctx->cstrm);
 	vfree(zctx->mem);
 	kfree(zctx);
 }
@@ -56,8 +57,11 @@ static int lz4hc_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 		if (!zctx->dstrm)
 			goto error;
 
-		zctx->cstrm = kzalloc(sizeof(*zctx->cstrm), GFP_KERNEL);
+		zctx->cstrm = kvzalloc(LZ4HC_MEM_COMPRESS, GFP_KERNEL);
 		if (!zctx->cstrm)
+			goto error;
+
+		if (!LZ4_initStreamHC(zctx->cstrm, LZ4HC_MEM_COMPRESS))
 			goto error;
 	}
 
@@ -79,7 +83,7 @@ static int lz4hc_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 				      req->dst_len, params->level,
 				      zctx->mem);
 	} else {
-		LZ4_resetStreamHC(zctx->cstrm, params->level);
+		LZ4_resetStreamHC_fast(zctx->cstrm, params->level);
 		ret = LZ4_loadDictHC(zctx->cstrm, params->dict,
 				     params->dict_sz);
 		if (ret != params->dict_sz)
